@@ -1,0 +1,47 @@
+# 用于配置 API 连接参数和生成参数
+
+# LM Studio API 配置
+api:
+  # LM Studio 服务地址（OpenAI 兼容 API）
+  base_url: "http://localhost:1234/v1"
+  # 使用的模型名称（与 LM Studio 中加载的模型一致）
+  model: "qwen2.5-7b-instruct-1m"
+  # API 请求超时时间（秒）
+  timeout: 2400
+  # 最大重试次数
+  max_retries: 0
+
+# 文本生成参数
+generation:
+  # 采样温度（越高越有创造性，越低越确定）
+  # 推荐：大纲 0.7，章节 0.8-0.9
+  temperature: 0.8
+  # 单次生成的最大 token 数
+  # max_tokens: 4096
+  max_tokens: 8192
+  # 重复惩罚（防止生成重复内容）
+  repetition_penalty: 1.1
+  # 生成频率惩罚
+  frequency_penalty: 0.0
+  # presence 惩罚
+  presence_penalty: 0.0
+  # 核采样概率阈值
+  top_p: 0.9
+
+# 输出配置
+output:
+  # 小说输出目录
+  novel_dir: "novel_output"
+  # 大纲文件名
+  outline_filename: "outline.md"
+  # 章节文件名前缀
+  chapter_prefix: "chapter_"
+  # 章节文件名后缀
+  chapter_suffix: ".md"
+
+# 日志配置
+logging:
+  # 日志级别：DEBUG, INFO, WARNING, ERROR
+  level: "INFO"
+  # 是否启用详细输出（流式输出）
+  verbose: true

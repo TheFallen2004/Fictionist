@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 小说生成器</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;700&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        .novel-font { font-family: 'Noto Serif SC', serif; }
+        .output-scroll { max-height: 60vh; overflow-y: auto; scroll-behavior: smooth; }
+        .tab-active { border-bottom: 2px solid #3b82f6; color: #3b82f6; }
+    </style>
+</head>
+<body class="bg-gray-50 text-gray-900 min-h-screen">
+    <div class="max-w-4xl mx-auto px-4 py-8">
+        <!-- Header -->
+        <header class="mb-8 text-center">
+            <h1 class="text-3xl font-bold text-blue-600 mb-2">
+                <i class="fas fa-book-open mr-2"></i>AI 小说生成器
+            </h1>
+        </header>
+
+        <!-- Config Section -->
+        <section class="bg-white rounded-xl shadow-sm p-6 mb-6">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+                <div class="flex-1 min-w-[200px]">
+                    <label class="block text-sm font-medium text-gray-700 mb-1">选择本地模型</label>
+                    <div class="relative">
+                        <select id="modelSelect" class="w-full bg-gray-50 border border-gray-200 rounded-lg px-4 py-2 appearance-none focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                            <option value="">正在加载模型...</option>
+                        </select>
+                        <div class="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none text-gray-400">
+                            <i class="fas fa-chevron-down text-xs"></i>
+                        </div>
+                    </div>
+                    <label class="block text-sm font-medium text-gray-700 mb-1" style="margin-top: 10px;">选择本地模型</label>
+                </div>
+                <button id="refreshModels" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors">
+                    <i class="fas fa-sync-alt"></i>
+                </button>
+            </div>
+        </section>
+
+        <!-- Main Content Tabs -->
+        <div class="bg-white rounded-xl shadow-sm overflow-hidden">
+            <div class="flex border-b">
+                <button id="tabOutline" class="flex-1 py-4 text-center font-medium tab-active transition-all">生成大纲</button>
+                <button id="tabChapters" class="flex-1 py-4 text-center font-medium text-gray-500 transition-all">生成正文</button>
+            </div>
+
+            <!-- Tab: Outline -->
+            <div id="outlinePanel" class="p-6">
+                <div class="space-y-4">
+                    <div class="flex items-center justify-between mb-2">
+                        <h2 class="text-lg font-bold text-gray-700">新小说设定</h2>
+                        <button onclick="document.getElementById('importOutlineInput').click()" class="text-sm text-blue-600 hover:text-blue-800 flex items-center gap-1">
+                            <i class="fas fa-file-import"></i> 导入已有大纲
+                        </button>
+                        <input type="file" id="importOutlineInput" class="hidden" accept=".md,.txt" onchange="uploadFile('/api/upload/outline', this)">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">书名</label>
+                        <input type="text" id="bookTitle" class="w-full border border-gray-200 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="例如：剑破九霄">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">题材标签</label>
+                        <input type="text" id="bookDesc" class="w-full border border-gray-200 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="例如：玄幻, 系统, 无敌流">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">故事简介</label>
+                        <textarea id="bookSynopsis" rows="4" class="w-full border border-gray-200 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="输入核心剧情概要..."></textarea>
+                    </div>
+                    <button id="btnGenerateOutline" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg shadow-lg transition-all flex items-center justify-center gap-2">
+                        <i class="fas fa-magic"></i> 开始生成大纲
+                    </button>
+                </div>
+            </div>
+
+            <!-- Tab: Chapters -->
+            <div id="chaptersPanel" class="p-6 hidden">
+                <div class="flex items-center justify-between mb-4">
+                    <div id="outlineStatus" class="text-sm text-gray-500 italic">正在检查大纲文件...</div>
+                    <button id="btnDownloadOutline" class="hidden text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 px-2 py-1 rounded border flex items-center gap-1">
+                        <i class="fas fa-download"></i> 下载大纲
+                    </button>
+                </div>
+                <div id="chapterList" class="space-y-3">
+                    <!-- Chapters will be listed here -->
+                </div>
+                <input type="file" id="importChapterInput" class="hidden" accept=".md,.txt">
+            </div>
+        </div>
+
+        <!-- Output Console -->
+        <section id="outputSection" class="mt-8 hidden">
+            <div class="flex items-center justify-between mb-2 px-1">
+                <h3 class="font-bold text-gray-700"><i class="fas fa-terminal mr-2"></i>正在生成输出</h3>
+                <span id="genStatus" class="text-xs px-2 py-1 bg-blue-100 text-blue-700 rounded-full animate-pulse">正在生成...</span>
+            </div>
+            <div class="bg-gray-900 rounded-xl p-4 shadow-inner">
+                <div id="outputContent" class="output-scroll novel-font text-gray-300 leading-relaxed whitespace-pre-wrap text-sm md:text-base"></div>
+            </div>
+        </section>
+    </div>
+
+    <script>
+        // 用户 ID 管理
+        let userId = localStorage.getItem('fictionist_user_id');
+        if (!userId) {
+            userId = 'user_' + Math.random().toString(36).substr(2, 9);
+            localStorage.setItem('fictionist_user_id', userId);
+        }
+
+        // 全局生成状态
+        let isGenerating = false;
+        let generatingChapters = new Set();
+        let currentReader = null;
+        let abortController = null;
+
+        // 封装 Fetch 增加 Header
+        async function fetchAPI(url, options = {}) {
+            options.headers = options.headers || {};
+            options.headers['X-User-ID'] = userId;
+            return fetch(url, options);
+        }
+
+        const elements = {
+            modelSelect: document.getElementById('modelSelect'),
+            refreshModels: document.getElementById('refreshModels'),
+            tabOutline: document.getElementById('tabOutline'),
+            tabChapters: document.getElementById('tabChapters'),
+            outlinePanel: document.getElementById('outlinePanel'),
+            chaptersPanel: document.getElementById('chaptersPanel'),
+            btnGenerateOutline: document.getElementById('btnGenerateOutline'),
+            btnDownloadOutline: document.getElementById('btnDownloadOutline'),
+            outputSection: document.getElementById('outputSection'),
+            outputContent: document.getElementById('outputContent'),
+            genStatus: document.getElementById('genStatus'),
+            chapterList: document.getElementById('chapterList'),
+            outlineStatus: document.getElementById('outlineStatus'),
+            titleInput: document.getElementById('bookTitle'),
+            descInput: document.getElementById('bookDesc'),
+            synopsisInput: document.getElementById('bookSynopsis')
+        };
+
+        function setGenerating(status, chapterNum = null) {
+            if (chapterNum !== null) {
+                if (status) generatingChapters.add(chapterNum);
+                else generatingChapters.delete(chapterNum);
+            } else {
+                isGenerating = status;
+            }
+            
+            elements.btnGenerateOutline.disabled = isGenerating;
+            if (isGenerating) {
+                elements.btnGenerateOutline.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>生成中...';
+                elements.btnGenerateOutline.classList.add('opacity-50', 'cursor-not-allowed');
+            } else {
+                elements.btnGenerateOutline.innerHTML = '<i class="fas fa-magic"></i> 开始生成大纲';
+                elements.btnGenerateOutline.classList.remove('opacity-50', 'cursor-not-allowed');
+            }
+            // 重新渲染章节列表以更新其中的按钮状态
+            updateProjectStatus();
+        }
+
+        // --- Download/Upload Helpers ---
+        async function uploadFile(url, input, extraData = {}) {
+            if (!input.files.length) return;
+            const formData = new FormData();
+            formData.append('file', input.files[0]);
+            for (const key in extraData) formData.append(key, extraData[key]);
+
+            try {
+                const resp = await fetchAPI(url, { method: 'POST', body: formData });
+                const data = await resp.json();
+                if (data.success) {
+                    alert(data.message || "上传成功");
+                    updateProjectStatus();
+                } else {
+                    alert("错误: " + data.error);
+                }
+            } catch (err) {
+                alert("连接失败: " + err);
+            }
+            input.value = ''; // Reset
+        }
+
+        function downloadFile(url) {
+            const a = document.createElement('a');
+            a.href = url + (url.includes('?') ? '&' : '?') + 'user_id=' + userId;
+            a.download = '';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+        }
+
+        window.generateAllChapters = () => {
+            if (isGenerating) return;
+            const payload = { model: elements.modelSelect.value };
+            startStreaming('/api/generate_all_chapters', payload);
+        };
+
+        window.downloadFullNovel = () => {
+            window.location.href = `/api/download/full?user_id=${userId}`;
+        };
+
+        elements.btnDownloadOutline.onclick = () => downloadFile('/api/download/outline');
+
+        let currentUploadingChapter = null;
+        window.triggerChapterUpload = (num) => {
+            currentUploadingChapter = num;
+            document.getElementById('importChapterInput').click();
+        };
+
+        document.getElementById('importChapterInput').onchange = function() {
+            if (currentUploadingChapter !== null) {
+                uploadFile('/api/upload/chapter', this, { chapter_num: currentUploadingChapter });
+                currentUploadingChapter = null;
+            }
+        };
+
+        // --- Model Management ---
+        async function fetchModels() {
+            try {
+                const resp = await fetchAPI('/api/models');
+                const data = await resp.json();
+                if (data.success) {
+                    elements.modelSelect.innerHTML = data.models.map(m => `<option value="${m}">${m}</option>`).join('');
+                }
+            } catch (err) {
+                console.error("加载模型失败", err);
+            }
+        }
+
+        elements.refreshModels.onclick = fetchModels;
+        fetchModels();
+
+        // --- Tab Switching ---
+        elements.tabOutline.onclick = () => {
+            elements.tabOutline.classList.add('tab-active');
+            elements.tabOutline.classList.remove('text-gray-500');
+            elements.tabChapters.classList.remove('tab-active');
+            elements.tabChapters.classList.add('text-gray-500');
+            elements.outlinePanel.classList.remove('hidden');
+            elements.chaptersPanel.classList.add('hidden');
+        };
+
+        elements.tabChapters.onclick = () => {
+            elements.tabChapters.classList.add('tab-active');
+            elements.tabChapters.classList.remove('text-gray-500');
+            elements.tabOutline.classList.remove('tab-active');
+            elements.tabOutline.classList.add('text-gray-500');
+            elements.chaptersPanel.classList.remove('hidden');
+            elements.outlinePanel.classList.add('hidden');
+            updateProjectStatus();
+        };
+
+        // --- Status Management ---
+        async function updateProjectStatus() {
+            try {
+                const resp = await fetchAPI('/api/status');
+                const data = await resp.json();
+                if (data.success) {
+                    if (data.project_info) {
+                        elements.titleInput.value = data.project_info.title || '';
+                        elements.synopsisInput.value = data.project_info.synopsis || '';
+                        elements.descInput.value = data.project_info.desc || '';
+                    }
+
+                    if (!data.has_outline) {
+                        elements.outlineStatus.innerText = "❌ 尚未生成大纲，请先生成大纲或导入大纲。";
+                        elements.chapterList.innerHTML = '';
+                        elements.btnDownloadOutline.classList.add('hidden');
+                        return;
+                    }
+                    elements.outlineStatus.innerText = "✅ 大纲已就绪，点击下方章节开始生成正文。";
+                    elements.btnDownloadOutline.classList.remove('hidden');
+                    
+                    const globalDisabled = isGenerating ? 'disabled opacity-50 cursor-not-allowed' : '';
+                    const anyGenerating = isGenerating || generatingChapters.size > 0;
+
+                    let html = `
+                        <div class="flex gap-2 mb-4">
+                            <button onclick="generateAllChapters()" ${anyGenerating ? 'disabled opacity-50 cursor-not-allowed' : ''} class="flex-1 bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2">
+                                <i class="fas fa-magic"></i> ${anyGenerating ? '正在生成...' : '一键生成所有章节'}
+                            </button>
+                            <button onclick="downloadFullNovel()" class="flex-1 bg-green-600 hover:bg-green-700 text-white py-2 rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2">
+                                <i class="fas fa-book"></i> 下载全文 (TXT)
+                            </button>
+                        </div>
+                    `;
+
+                    html += data.chapters.map(ch => {
+                        const isGenerated = data.existing_chapters.includes(ch.number);
+                        const isThisGenerating = generatingChapters.has(ch.number);
+                        const btnDisabled = (isGenerating || isThisGenerating) ? 'disabled opacity-50 cursor-not-allowed' : '';
+
+                        return `
+                            <div class="flex items-center justify-between p-3 border rounded-lg hover:bg-gray-50 transition-colors">
+                                <span class="font-medium text-gray-700">第 ${ch.number} 章：${ch.title}</span>
+                                <div class="flex items-center gap-2">
+                                    <button onclick="triggerChapterUpload(${ch.number})" class="p-2 text-gray-400 hover:text-blue-500 transition-colors" title="导入已有正文">
+                                        <i class="fas fa-file-upload"></i>
+                                    </button>
+                                    ${isGenerated ? `
+                                        <button onclick="downloadFile('/api/download/chapter/${ch.number}')" class="p-2 text-gray-500 hover:text-blue-600 transition-colors" title="下载本章">
+                                            <i class="fas fa-download"></i>
+                                        </button>
+                                    ` : ''}
+                                    <button onclick="generateChapter(${ch.number})" ${btnDisabled} class="px-4 py-1.5 rounded-md text-sm font-bold ${isGenerated ? 'bg-green-100 text-green-700' : 'bg-blue-600 text-white shadow-sm'}">
+                                        ${isThisGenerating ? '<i class="fas fa-spinner fa-spin mr-1"></i>正在生成' : (isGenerated ? '重新生成' : '开始创作')}
+                                    </button>
+                                </div>
+                            </div>
+                        `;
+                    }).join('');
+                    elements.chapterList.innerHTML = html;
+                }
+            } catch (err) {
+                console.error("更新状态失败", err);
+            }
+        }
+
+        // --- Generation Logic ---
+        function startStreaming(url, payload, chapterNum = null) {
+            // 检查是否已经在生成该章节
+            if (chapterNum !== null && generatingChapters.has(chapterNum)) return;
+            // 如果是全局生成（如大纲），检查 isGenerating
+            if (chapterNum === null && isGenerating) return;
+
+            const isFirstTask = !isGenerating && generatingChapters.size === 0;
+            
+            if (chapterNum !== null) {
+                setGenerating(true, chapterNum);
+            } else {
+                setGenerating(true);
+            }
+
+            elements.outputSection.classList.remove('hidden');
+            if (isFirstTask) {
+                elements.outputContent.innerText = '';
+            } else {
+                const timestamp = new Date().toLocaleTimeString();
+                elements.outputContent.innerText += `\n[${timestamp}] 任务已加入队列，等待中...\n`;
+            }
+            elements.genStatus.innerText = '正在生成...';
+            elements.genStatus.classList.remove('hidden');
+            
+            abortController = new AbortController();
+            
+            // 使用 Fetch API 处理流式响应 (EventSource 不太好处理 POST)
+            fetchAPI(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: abortController.signal
+            }).then(response => {
+                currentReader = response.body.getReader();
+                const decoder = new TextDecoder();
+
+                function read() {
+                    return currentReader.read().then(({ done, value }) => {
+                        if (done) {
+                            if (chapterNum !== null) setGenerating(false, chapterNum);
+                            else setGenerating(false);
+                            currentReader = null;
+                            abortController = null;
+                            return;
+                        }
+                        const chunk = decoder.decode(value);
+                        const lines = chunk.split('\n');
+                        for (const line of lines) {
+                            if (line.startsWith('data: ')) {
+                                try {
+                                    const data = JSON.parse(line.substring(6));
+                                    if (data.type === 'chunk') {
+                                        const isNearBottom = elements.outputContent.scrollHeight - elements.outputContent.scrollTop - elements.outputContent.clientHeight < 100;
+                                        elements.outputContent.innerText += data.content;
+                                        if (isNearBottom) {
+                                            elements.outputContent.scrollTop = elements.outputContent.scrollHeight;
+                                        }
+                                    } else if (data.type === 'info') {
+                                        const isNearBottom = elements.outputContent.scrollHeight - elements.outputContent.scrollTop - elements.outputContent.clientHeight < 100;
+                                        // 醒目展示排队或系统信息
+                                        const timestamp = new Date().toLocaleTimeString();
+                                        elements.outputContent.innerText += `\n[${timestamp}]  ${data.content}\n`;
+                                        if (isNearBottom) {
+                                            elements.outputContent.scrollTop = elements.outputContent.scrollHeight;
+                                        }
+                                    } else if (data.type === 'done') {
+                                        elements.genStatus.innerText = '生成完毕';
+                                        elements.genStatus.classList.add('bg-green-100', 'text-green-700');
+                                        elements.genStatus.classList.remove('animate-pulse');
+                                        if (chapterNum !== null) setGenerating(false, chapterNum);
+                                        else setGenerating(false);
+                                    } else if (data.type === 'error') {
+                                        elements.outputContent.innerText += "\n\n[错误] " + data.content;
+                                        elements.genStatus.innerText = '出错了';
+                                        if (chapterNum !== null) setGenerating(false, chapterNum);
+                                        else setGenerating(false);
+                                    }
+                                } catch (e) {
+                                    // 忽略部分解析错误
+                                }
+                            }
+                        }
+                        return read();
+                    });
+                }
+                return read();
+            }).catch(err => {
+                if (err.name === 'AbortError') {
+                    elements.outputContent.innerText += "\n\n[提示] 生成已中止";
+                } else {
+                    elements.outputContent.innerText += "\n\n[连接错误] " + err;
+                }
+                if (chapterNum !== null) setGenerating(false, chapterNum);
+                else setGenerating(false);
+                currentReader = null;
+                abortController = null;
+            });
+        }
+
+        elements.btnGenerateOutline.onclick = () => {
+            const payload = {
+                title: elements.titleInput.value,
+                desc: elements.descInput.value,
+                synopsis: elements.synopsisInput.value,
+                model: elements.modelSelect.value
+            };
+            if (!payload.title || !payload.synopsis) return alert("请填写标题和简介");
+            startStreaming('/api/generate_outline', payload);
+        };
+
+        window.generateChapter = (num) => {
+            const payload = {
+                chapter_num: num,
+                model: elements.modelSelect.value
+            };
+            startStreaming('/api/generate_chapter', payload, num);
+        };
+
+        // 初始状态
+        updateProjectStatus();
+
+        // 处理移动端切屏/切换应用导致的页面状态异常
+        document.addEventListener('visibilitychange', () => {
+            const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+            
+            if (document.visibilityState === 'hidden') {
+                // 仅在移动端页面不可见时中止请求，防止 PC 端切换标签页也被中断
+                if (isMobile && abortController) {
+                    abortController.abort();
+                }
+            } else if (document.visibilityState === 'visible') {
+                // 页面重新可见时，仅在移动端检查状态是否异常（PC端切换标签页不应重置）
+                const hasInconsistentState = (isGenerating || generatingChapters.size > 0);
+                if (isMobile && hasInconsistentState) {
+                    isGenerating = false;
+                    generatingChapters.clear();
+                    updateProjectStatus();
+                }
+            }
+        });
+    </script>
+</body>
+</html>
