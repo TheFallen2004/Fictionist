@@ -27,20 +27,43 @@
         <section class="bg-white rounded-xl shadow-sm p-6 mb-6">
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <div class="flex-1 min-w-[200px]">
-                    <label class="block text-sm font-medium text-gray-700 mb-1">选择本地模型</label>
-                    <div class="relative">
-                        <select id="modelSelect" class="w-full bg-gray-50 border border-gray-200 rounded-lg px-4 py-2 appearance-none focus:ring-2 focus:ring-blue-500 focus:outline-none">
-                            <option value="">正在加载模型...</option>
-                        </select>
-                        <div class="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none text-gray-400">
-                            <i class="fas fa-chevron-down text-xs"></i>
+                    <label class="block text-sm font-medium text-gray-700 mb-1">模型来源</label>
+                    <select id="apiModeSelect" class="w-full bg-gray-50 border border-gray-200 rounded-lg px-4 py-2 mb-3 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                        <option value="local">本地模型（LM Studio）</option>
+                        <option value="external">外部 API（OpenAI 兼容）</option>
+                    </select>
+                    <div id="localModelFields">
+                        <label class="block text-sm font-medium text-gray-700 mb-1">选择模型</label>
+                        <div class="relative">
+                            <select id="modelSelect" class="w-full bg-gray-50 border border-gray-200 rounded-lg px-4 py-2 appearance-none focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                                <option value="">正在加载模型...</option>
+                            </select>
+                            <div class="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none text-gray-400">
+                                <i class="fas fa-chevron-down text-xs"></i>
+                            </div>
+                        </div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1" style="margin-top: 10px;">本地推荐 qwen2.5-7b-instruct-1m</label>
+                        <div class="mt-2">
+                            <button id="refreshModels" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors border border-gray-200">
+                                <i class="fas fa-sync-alt"></i>
+                            </button>
                         </div>
                     </div>
-                    <label class="block text-sm font-medium text-gray-700 mb-1" style="margin-top: 10px;">用 qwen2.5-7b-instruct-1m 效果最好</label>
+                    <div id="externalApiFields" class="hidden space-y-2 mt-3">
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">外部模型名称</label>
+                            <input type="text" id="externalModelInput" class="w-full border border-gray-200 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="例如：gpt-4o-mini / deepseek-chat / qwen-plus">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">API Base URL（OpenAI 兼容）</label>
+                            <input type="text" id="externalApiBaseInput" class="w-full border border-gray-200 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="例如：https://api.openai.com/v1">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">API Key</label>
+                            <input type="password" id="externalApiKeyInput" class="w-full border border-gray-200 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none" placeholder="输入你的 API Key">
+                        </div>
+                    </div>
                 </div>
-                <button id="refreshModels" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors">
-                    <i class="fas fa-sync-alt"></i>
-                </button>
             </div>
         </section>
 
@@ -211,7 +234,13 @@
         }
 
         const elements = {
+            apiModeSelect: document.getElementById('apiModeSelect'),
+            localModelFields: document.getElementById('localModelFields'),
             modelSelect: document.getElementById('modelSelect'),
+            externalApiFields: document.getElementById('externalApiFields'),
+            externalModelInput: document.getElementById('externalModelInput'),
+            externalApiBaseInput: document.getElementById('externalApiBaseInput'),
+            externalApiKeyInput: document.getElementById('externalApiKeyInput'),
             refreshModels: document.getElementById('refreshModels'),
             tabOutline: document.getElementById('tabOutline'),
             tabChapters: document.getElementById('tabChapters'),
@@ -229,6 +258,37 @@
             descInput: document.getElementById('bookDesc'),
             synopsisInput: document.getElementById('bookSynopsis')
         };
+
+        function getLlmConfigPayload() {
+            const apiMode = elements.apiModeSelect.value;
+            if (apiMode === 'external') {
+                const externalModel = elements.externalModelInput.value.trim();
+                const externalApiBase = elements.externalApiBaseInput.value.trim();
+                const externalApiKey = elements.externalApiKeyInput.value.trim();
+                if (!externalModel || !externalApiBase) {
+                    throw new Error('外部 API 模式下请填写模型名称和 API Base URL');
+                }
+                return {
+                    api_mode: 'external',
+                    model: externalModel,
+                    external_api_base: externalApiBase,
+                    external_api_key: externalApiKey
+                };
+            }
+            return {
+                api_mode: 'local',
+                model: elements.modelSelect.value
+            };
+        }
+
+        function updateApiModeUI() {
+            const isExternal = elements.apiModeSelect.value === 'external';
+            elements.localModelFields.classList.toggle('hidden', isExternal);
+            elements.externalApiFields.classList.toggle('hidden', !isExternal);
+            elements.modelSelect.disabled = isExternal;
+            elements.modelSelect.classList.toggle('opacity-50', isExternal);
+            elements.modelSelect.classList.toggle('cursor-not-allowed', isExternal);
+        }
 
         function setGenerating(status, chapterNum = null) {
             if (chapterNum !== null) {
@@ -287,17 +347,11 @@
 
         elements.btnStopGeneration.onclick = stopGeneration;
 
-        // 刷新/关闭页面时主动中断模型生成
-        const stopOnUnload = (event) => {
-            const anyGenerating = isGenerating || generatingChapters.size > 0;
-            if (!anyGenerating) return;
-
+        // 仅在刷新/关闭页面时主动中断模型生成；切后台/切标签不触发停止
+        const stopOnUnload = () => {
+            const maybeGenerating = serverIsGenerating || isGenerating || generatingChapters.size > 0;
+            if (!maybeGenerating) return;
             const url = `/api/stop_generation?user_id=${userId}&session_id=${sessionId}`;
-            
-            // 针对 iOS 的特殊处理：如果 event.persisted 为 true，说明只是进入后台（切屏），不停止
-            if (event && event.type === 'pagehide' && event.persisted) {
-                return;
-            }
 
             // 1. 优先使用 sendBeacon (POST)
             if (navigator.sendBeacon) {
@@ -313,7 +367,6 @@
         };
 
         window.addEventListener('beforeunload', stopOnUnload);
-        window.addEventListener('pagehide', stopOnUnload); // 关键：iOS 必须使用 pagehide
 
         // --- Download/Upload Helpers ---
         async function uploadFile(url, input, extraData = {}) {
@@ -348,8 +401,12 @@
 
         window.generateAllChapters = () => {
             if (isGenerating) return;
-            const payload = { model: elements.modelSelect.value };
-            startStreaming('/api/generate_all_chapters', payload);
+            try {
+                const payload = getLlmConfigPayload();
+                startStreaming('/api/generate_all_chapters', payload);
+            } catch (err) {
+                alert(err.message || err);
+            }
         };
 
         window.downloadFullNovel = () => {
@@ -374,7 +431,13 @@
         // --- Model Management ---
         async function fetchModels() {
             try {
-                const resp = await fetchAPI('/api/models');
+                const params = new URLSearchParams();
+                params.set('api_mode', elements.apiModeSelect.value);
+                if (elements.apiModeSelect.value === 'external') {
+                    params.set('external_api_base', elements.externalApiBaseInput.value.trim());
+                    params.set('external_api_key', elements.externalApiKeyInput.value.trim());
+                }
+                const resp = await fetchAPI(`/api/models?${params.toString()}`);
                 const data = await resp.json();
                 if (data.success) {
                     elements.modelSelect.innerHTML = data.models.map(m => `<option value="${m}">${m}</option>`).join('');
@@ -384,7 +447,12 @@
             }
         }
 
+        elements.apiModeSelect.onchange = () => {
+            updateApiModeUI();
+            fetchModels();
+        };
         elements.refreshModels.onclick = fetchModels;
+        updateApiModeUI();
         fetchModels();
 
         // --- Tab Switching ---
@@ -638,14 +706,19 @@
         }
 
         elements.btnGenerateOutline.onclick = () => {
-            const payload = {
-                title: elements.titleInput.value,
-                desc: elements.descInput.value,
-                synopsis: elements.synopsisInput.value,
-                model: elements.modelSelect.value
-            };
-            if (!payload.title || !payload.synopsis) return alert("请填写标题和简介");
-            startStreaming('/api/generate_outline', payload);
+            try {
+                const llmPayload = getLlmConfigPayload();
+                const payload = {
+                    title: elements.titleInput.value,
+                    desc: elements.descInput.value,
+                    synopsis: elements.synopsisInput.value,
+                    ...llmPayload
+                };
+                if (!payload.title || !payload.synopsis) return alert("请填写标题和简介");
+                startStreaming('/api/generate_outline', payload);
+            } catch (err) {
+                alert(err.message || err);
+            }
         };
 
         function canGenerateChapterNow(num, existingChapters = []) {
@@ -668,11 +741,16 @@
                 // 状态获取失败时不中断原有生成流程
             }
 
-            const payload = {
-                chapter_num: num,
-                model: elements.modelSelect.value
-            };
-            startStreaming('/api/generate_chapter', payload, num);
+            try {
+                const llmPayload = getLlmConfigPayload();
+                const payload = {
+                    chapter_num: num,
+                    ...llmPayload
+                };
+                startStreaming('/api/generate_chapter', payload, num);
+            } catch (err) {
+                alert(err.message || err);
+            }
         };
 
         // 初始状态

@@ -13,7 +13,7 @@ import time
 import logging
 import asyncio
 from collections import deque
-from typing import Optional, Iterator, Any, List, Dict, Callable, Coroutine
+from typing import Optional, Iterator, Any, List, Dict, Callable, Coroutine, Tuple
 from pathlib import Path
 
 import yaml
@@ -219,6 +219,39 @@ class LMStudioClient:
             )
         return self._client
 
+    def _resolve_client_config(self, api_override: Optional[Dict[str, Any]] = None) -> Tuple[str, str, int]:
+        """
+        解析本次请求应使用的客户端配置（兼容外部 OpenAI 兼容 API）
+        """
+        if not api_override:
+            return self.base_url, "lm-studio", self.timeout
+
+        base_url = (api_override.get("base_url") or "").strip() or self.base_url
+        # 用户常会粘贴完整路径 .../chat/completions，这里自动规范为 API 基地址
+        if base_url.endswith("/chat/completions"):
+            base_url = base_url[: -len("/chat/completions")]
+        base_url = base_url.rstrip("/")
+        api_key = api_override.get("api_key")
+        if api_key is None or str(api_key).strip() == "":
+            api_key = "lm-studio"
+        timeout = int(api_override.get("timeout", self.timeout))
+        return base_url, api_key, timeout
+
+    def _get_client_for_request(self, api_override: Optional[Dict[str, Any]] = None) -> AsyncOpenAI:
+        """
+        获取本次请求使用的客户端。
+        - 无 override 时复用默认懒加载 client
+        - 有 override 时创建临时 client（避免污染全局默认 client）
+        """
+        if not api_override:
+            return self._get_client()
+        base_url, api_key, timeout = self._resolve_client_config(api_override)
+        return AsyncOpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout
+        )
+
     async def generate(
         self,
         prompt: str,
@@ -227,6 +260,7 @@ class LMStudioClient:
         max_tokens: Optional[int] = None,
         stream: bool = True,
         model: Optional[str] = None,
+        api_override: Optional[Dict[str, Any]] = None,
         callback: Optional[Callable[[Dict[str, Any]], Coroutine[Any, Any, None]]] = None,
         id_callback: Optional[Callable[[int], None]] = None,
     ) -> int:
@@ -262,6 +296,7 @@ class LMStudioClient:
             "frequency_penalty": self.frequency_penalty,
             "presence_penalty": self.presence_penalty,
             "top_p": self.top_p,
+            "_api_override": api_override or None,
         }
 
         # 为了实现非阻塞的生成，我们需要一个机制来等待队列处理到这个请求
@@ -317,12 +352,14 @@ class LMStudioClient:
         """
         流式生成迭代器
         """
-        client = self._get_client()
+        request_params = dict(params)
+        api_override = request_params.pop("_api_override", None)
+        client = self._get_client_for_request(api_override)
         stream = None
         try:
             for attempt in range(self.max_retries + 1):
                 try:
-                    stream = await client.chat.completions.create(**params)
+                    stream = await client.chat.completions.create(**request_params)
                     async for chunk in stream:
                         if chunk.choices and chunk.choices[0].delta.content:
                             yield chunk.choices[0].delta.content
@@ -330,7 +367,7 @@ class LMStudioClient:
                 except (APIError, APITimeoutError, httpx.ConnectError, httpx.RemoteProtocolError) as e:
                     logger.error(f"流式迭代错误 (尝试 {attempt + 1}): {str(e)}")
                     if attempt == self.max_retries:
-                        raise Exception(f"连接 LM Studio 失败: {str(e)}")
+                        raise Exception(f"连接模型 API 失败: {str(e)}")
                     await asyncio.sleep(1)
         except asyncio.CancelledError:
             raise
@@ -345,10 +382,12 @@ class LMStudioClient:
         """
         非流式生成
         """
-        client = self._get_client()
+        request_params = dict(params)
+        api_override = request_params.pop("_api_override", None)
+        client = self._get_client_for_request(api_override)
         for attempt in range(self.max_retries + 1):
             try:
-                response = await client.chat.completions.create(**params)
+                response = await client.chat.completions.create(**request_params)
                 return response.choices[0].message.content
             except Exception as e:
                 if attempt < self.max_retries:
@@ -357,12 +396,12 @@ class LMStudioClient:
                 raise
         return ""
 
-    async def list_models(self) -> List[str]:
+    async def list_models(self, api_override: Optional[Dict[str, Any]] = None) -> List[str]:
         """
         获取可用的模型列表
         """
         try:
-            client = self._get_client()
+            client = self._get_client_for_request(api_override)
             models_resp = await client.models.list()
             return [m.id for m in models_resp.data]
         except Exception as e:
@@ -374,6 +413,7 @@ class LMStudioClient:
         prompt: str,
         system_prompt: Optional[str] = None,
         model: Optional[str] = None,
+        api_override: Optional[Dict[str, Any]] = None,
         stream: bool = True,
         callback: Optional[Callable[[Dict[str, Any]], Coroutine[Any, Any, None]]] = None,
         id_callback: Optional[Callable[[int], None]] = None,
@@ -387,6 +427,7 @@ class LMStudioClient:
             max_tokens=4096,
             stream=stream,
             model=model,
+            api_override=api_override,
             callback=callback,
             id_callback=id_callback
         )
@@ -396,6 +437,7 @@ class LMStudioClient:
         prompt: str,
         system_prompt: Optional[str] = None,
         model: Optional[str] = None,
+        api_override: Optional[Dict[str, Any]] = None,
         stream: bool = True,
         callback: Optional[Callable[[Dict[str, Any]], Coroutine[Any, Any, None]]] = None,
         id_callback: Optional[Callable[[int], None]] = None,
@@ -409,6 +451,7 @@ class LMStudioClient:
             max_tokens=8192,
             stream=stream,
             model=model,
+            api_override=api_override,
             callback=callback,
             id_callback=id_callback
         )

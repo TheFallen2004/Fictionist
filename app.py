@@ -67,6 +67,26 @@ def get_user_id():
         uid = request.args.get('user_id', 'default')
     return uid
 
+def build_api_override(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    从请求载荷中构建外部模型 API 覆盖配置（OpenAI 兼容接口）。
+    """
+    if not payload:
+        return {}
+    api_mode = payload.get("api_mode", "local")
+    if api_mode != "external":
+        return {}
+
+    base_url = (payload.get("external_api_base") or "").strip()
+    api_key = (payload.get("external_api_key") or "").strip()
+    if not base_url:
+        return {}
+
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+    }
+
 def get_generator(user_id):
     """为特定用户获取生成器实例"""
     with generator_cache_lock:
@@ -87,8 +107,13 @@ def get_models():
     try:
         user_id = get_user_id()
         generator = get_generator(user_id)
+        api_override = build_api_override({
+            "api_mode": request.args.get("api_mode", "local"),
+            "external_api_base": request.args.get("external_api_base", ""),
+            "external_api_key": request.args.get("external_api_key", ""),
+        })
         # 在后台循环中运行异步任务，并等待结果（同步等待）
-        future = asyncio.run_coroutine_threadsafe(generator.llm.list_models(), background_loop)
+        future = asyncio.run_coroutine_threadsafe(generator.llm.list_models(api_override=api_override), background_loop)
         models = future.result(timeout=10) # 10秒超时
         return jsonify({"success": True, "models": models})
     except Exception as e:
@@ -159,6 +184,7 @@ def generate_outline():
     generator = get_generator(user_id)
     
     title, synopsis, desc, model = data.get('title'), data.get('synopsis'), data.get('desc', ''), data.get('model')
+    api_override = build_api_override(data)
 
     if not title or not synopsis:
         return jsonify({"success": False, "error": "标题和简介不能为空"})
@@ -199,7 +225,14 @@ def generate_outline():
                 template = generator.template_env.get_template("outline.j2")
                 prompt = template.render(book_title=title, synopsis=synopsis, desc=desc)
                 db.save_project(user_id, title, synopsis, desc)
-                await generator.llm.generate_outline(prompt, model=model, stream=True, callback=queue_callback, id_callback=set_request_id)
+                await generator.llm.generate_outline(
+                    prompt,
+                    model=model,
+                    api_override=api_override,
+                    stream=True,
+                    callback=queue_callback,
+                    id_callback=set_request_id
+                )
 
             asyncio.run_coroutine_threadsafe(submit_task(), background_loop)
             
@@ -226,6 +259,7 @@ def generate_chapter():
     session_id = request.headers.get('X-Session-ID') or request.args.get('session_id')
     generator = get_generator(user_id)
     chapter_num, model = int(data.get('chapter_num')), data.get('model')
+    api_override = build_api_override(data)
 
     cancel_user_active_task(user_id)
 
@@ -272,7 +306,14 @@ def generate_chapter():
                 logger.info(f"章节请求已入队 (Session: {session_id})，分配 ID: {rid}")
 
             async def submit_task():
-                await generator.llm.generate_chapter(prompt, model=model, stream=True, callback=queue_callback, id_callback=set_request_id)
+                await generator.llm.generate_chapter(
+                    prompt,
+                    model=model,
+                    api_override=api_override,
+                    stream=True,
+                    callback=queue_callback,
+                    id_callback=set_request_id
+                )
 
             asyncio.run_coroutine_threadsafe(submit_task(), background_loop)
             
@@ -296,7 +337,9 @@ def generate_all_chapters():
     """一键生成所有章节"""
     user_id = get_user_id()
     session_id = request.headers.get('X-Session-ID') or request.args.get('session_id')
-    generator, model = get_generator(user_id), request.json.get('model')
+    payload = request.json or {}
+    generator, model = get_generator(user_id), payload.get('model')
+    api_override = build_api_override(payload)
     
     cancel_user_active_task(user_id)
     msg_queue = queue.Queue()
@@ -353,7 +396,12 @@ def generate_all_chapters():
                 )
 
                 await generator.llm.generate_chapter(
-                    prompt, model=model, stream=True, callback=callback, id_callback=set_rid
+                    prompt,
+                    model=model,
+                    api_override=api_override,
+                    stream=True,
+                    callback=callback,
+                    id_callback=set_rid
                 )
                 await chapter_done.wait()
 
