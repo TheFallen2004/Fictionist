@@ -36,7 +36,7 @@
                             <i class="fas fa-chevron-down text-xs"></i>
                         </div>
                     </div>
-                    <label class="block text-sm font-medium text-gray-700 mb-1" style="margin-top: 10px;">选择本地模型</label>
+                    <label class="block text-sm font-medium text-gray-700 mb-1" style="margin-top: 10px;">用 qwen2.5-7b-instruct-1m 效果最好</label>
                 </div>
                 <button id="refreshModels" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors">
                     <i class="fas fa-sync-alt"></i>
@@ -97,7 +97,12 @@
         <!-- Output Console -->
         <section id="outputSection" class="mt-8 hidden">
             <div class="flex items-center justify-between mb-2 px-1">
-                <h3 class="font-bold text-gray-700"><i class="fas fa-terminal mr-2"></i>正在生成输出</h3>
+                <div class="flex items-center gap-3">
+                    <h3 class="font-bold text-gray-700"><i class="fas fa-terminal mr-2"></i>正在生成输出</h3>
+                    <button id="btnStopGeneration" class="hidden text-xs bg-red-50 hover:bg-red-100 text-red-600 px-2 py-1 rounded border border-red-200 flex items-center gap-1 transition-colors">
+                        <i class="fas fa-stop-circle"></i> 停止生成
+                    </button>
+                </div>
                 <span id="genStatus" class="text-xs px-2 py-1 bg-blue-100 text-blue-700 rounded-full animate-pulse">正在生成...</span>
             </div>
             <div class="bg-gray-900 rounded-xl p-4 shadow-inner">
@@ -107,24 +112,102 @@
     </div>
 
     <script>
-        // 用户 ID 管理
+        // 用户 ID 和 Session ID 管理
         let userId = localStorage.getItem('fictionist_user_id');
         if (!userId) {
             userId = 'user_' + Math.random().toString(36).substr(2, 9);
             localStorage.setItem('fictionist_user_id', userId);
         }
+        // 每次打开网页产生一个唯一的 Session ID
+        const sessionId = 'sess_' + Math.random().toString(36).substr(2, 9);
 
         // 全局生成状态
         let isGenerating = false;
         let generatingChapters = new Set();
         let currentReader = null;
         let abortController = null;
+        let serverIsGenerating = false;
+        let tailingTimer = null;
+        let lastTailedContent = "";
+        let activeStreamToken = 0;
+        let lastStreamActivityAt = 0;
+
+        function detachStreamingState() {
+            // 移动端切后台时，浏览器可能中断/冻结流式连接；清掉前端本地流状态，便于回前台后走服务端同步。
+            activeStreamToken += 1;
+            currentReader = null;
+            abortController = null;
+            isGenerating = false;
+            generatingChapters.clear();
+            lastStreamActivityAt = 0;
+        }
+
+        function isStreamStale() {
+            if (!currentReader || lastStreamActivityAt === 0) return true;
+            // 超过 5 秒无任何流数据，视为移动端冻结/断连的僵尸流
+            return Date.now() - lastStreamActivityAt > 5000;
+        }
+
+        function stopTailing() {
+            if (tailingTimer) {
+                clearInterval(tailingTimer);
+                tailingTimer = null;
+            }
+        }
+
+        function startTailing() {
+            if (tailingTimer) return;
+            // 初始化追尾基线：以当前输出为准，避免重复追加
+            lastTailedContent = elements.outputContent.innerText || "";
+
+            tailingTimer = setInterval(async () => {
+                try {
+                    const resp = await fetchAPI('/api/status');
+                    const data = await resp.json();
+                    if (!data.success) return;
+
+                    serverIsGenerating = !!data.is_generating;
+                    const latest = data.current_content || "";
+
+                    if (latest && latest !== lastTailedContent) {
+                        if (latest.startsWith(lastTailedContent)) {
+                            const delta = latest.slice(lastTailedContent.length);
+                            const isNearBottom = elements.outputContent.scrollHeight - elements.outputContent.scrollTop - elements.outputContent.clientHeight < 100;
+                            elements.outputContent.innerText += delta;
+                            if (isNearBottom) {
+                                elements.outputContent.scrollTop = elements.outputContent.scrollHeight;
+                            }
+                        } else {
+                            // 基线不一致（例如刷新/截断），直接以服务端为准覆盖
+                            elements.outputContent.innerText = latest;
+                            elements.outputContent.scrollTop = elements.outputContent.scrollHeight;
+                        }
+                        lastTailedContent = latest;
+                    }
+
+                    if (!serverIsGenerating) {
+                        elements.genStatus.innerText = '生成完毕';
+                        elements.genStatus.classList.remove('hidden', 'animate-pulse');
+                        elements.genStatus.classList.add('bg-green-100', 'text-green-700');
+                        elements.btnStopGeneration.classList.add('hidden');
+                        stopTailing();
+                        updateProjectStatus();
+                    }
+                } catch (e) {
+                    // 忽略临时网络错误，下一次间隔再试
+                }
+            }, 1000);
+        }
 
         // 封装 Fetch 增加 Header
         async function fetchAPI(url, options = {}) {
             options.headers = options.headers || {};
             options.headers['X-User-ID'] = userId;
-            return fetch(url, options);
+            options.headers['X-Session-ID'] = sessionId;
+            // 拼接 sessionId 到 URL 以备 sendBeacon 或其他方式使用
+            const separator = url.includes('?') ? '&' : '?';
+            const fullUrl = url + separator + 'user_id=' + userId + '&session_id=' + sessionId;
+            return fetch(fullUrl, options);
         }
 
         const elements = {
@@ -139,6 +222,7 @@
             outputSection: document.getElementById('outputSection'),
             outputContent: document.getElementById('outputContent'),
             genStatus: document.getElementById('genStatus'),
+            btnStopGeneration: document.getElementById('btnStopGeneration'),
             chapterList: document.getElementById('chapterList'),
             outlineStatus: document.getElementById('outlineStatus'),
             titleInput: document.getElementById('bookTitle'),
@@ -154,17 +238,82 @@
                 isGenerating = status;
             }
             
-            elements.btnGenerateOutline.disabled = isGenerating;
+            const anyGenerating = isGenerating || generatingChapters.size > 0;
+            
+            // 控制大纲生成按钮状态
+            elements.btnGenerateOutline.disabled = anyGenerating;
             if (isGenerating) {
                 elements.btnGenerateOutline.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>生成中...';
+                elements.btnGenerateOutline.classList.add('opacity-50', 'cursor-not-allowed');
+            } else if (anyGenerating) {
+                // 正在生成章节等其他任务时，大纲按钮显示为忙碌
+                elements.btnGenerateOutline.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>模型忙碌中...';
                 elements.btnGenerateOutline.classList.add('opacity-50', 'cursor-not-allowed');
             } else {
                 elements.btnGenerateOutline.innerHTML = '<i class="fas fa-magic"></i> 开始生成大纲';
                 elements.btnGenerateOutline.classList.remove('opacity-50', 'cursor-not-allowed');
             }
+
+            // 控制停止按钮显示
+            if (anyGenerating) {
+                elements.btnStopGeneration.classList.remove('hidden');
+            } else {
+                elements.btnStopGeneration.classList.add('hidden');
+            }
+
             // 重新渲染章节列表以更新其中的按钮状态
             updateProjectStatus();
         }
+
+        async function stopGeneration() {
+            if (confirm("确定要停止当前的生成任务吗？")) {
+                try {
+                    const resp = await fetchAPI('/api/stop_generation', { method: 'POST' });
+                    const data = await resp.json();
+                    if (data.success) {
+                        if (abortController) abortController.abort();
+                        isGenerating = false;
+                        generatingChapters.clear();
+                        setGenerating(false);
+                        elements.genStatus.innerText = '已停止';
+                        elements.genStatus.classList.remove('animate-pulse');
+                        elements.outputContent.innerText += "\n\n[用户指令] 任务已手动停止。";
+                    }
+                } catch (err) {
+                    console.error("停止任务失败", err);
+                }
+            }
+        }
+
+        elements.btnStopGeneration.onclick = stopGeneration;
+
+        // 刷新/关闭页面时主动中断模型生成
+        const stopOnUnload = (event) => {
+            const anyGenerating = isGenerating || generatingChapters.size > 0;
+            if (!anyGenerating) return;
+
+            const url = `/api/stop_generation?user_id=${userId}&session_id=${sessionId}`;
+            
+            // 针对 iOS 的特殊处理：如果 event.persisted 为 true，说明只是进入后台（切屏），不停止
+            if (event && event.type === 'pagehide' && event.persisted) {
+                return;
+            }
+
+            // 1. 优先使用 sendBeacon (POST)
+            if (navigator.sendBeacon) {
+                navigator.sendBeacon(url);
+            }
+            
+            // 2. 备选：使用 Image 对象触发 GET 请求 (iOS 兼容性好)
+            const img = new Image();
+            img.src = url + '&t=' + Date.now();
+
+            // 3. 备选：使用 fetch keepalive
+            fetch(url, { method: 'GET', keepalive: true }).catch(() => {});
+        };
+
+        window.addEventListener('beforeunload', stopOnUnload);
+        window.addEventListener('pagehide', stopOnUnload); // 关键：iOS 必须使用 pagehide
 
         // --- Download/Upload Helpers ---
         async function uploadFile(url, input, extraData = {}) {
@@ -270,6 +419,59 @@
                         elements.descInput.value = data.project_info.desc || '';
                     }
 
+                    // 同步后台生成状态
+                    serverIsGenerating = !!data.is_generating;
+                    const clientIsGenerating = isGenerating || generatingChapters.size > 0;
+                    const hasActiveStream = !!currentReader;
+                    const streamUnavailable = !hasActiveStream || isStreamStale();
+
+                    if (serverIsGenerating && (!clientIsGenerating || streamUnavailable)) {
+                        // 如果服务器在生成但前端没在“流式接收”，说明可能是切屏回来了
+                        elements.genStatus.innerText = '后台生成中...';
+                        elements.genStatus.classList.remove('bg-green-100', 'text-green-700');
+                        elements.genStatus.classList.remove('hidden');
+                        elements.genStatus.classList.add('animate-pulse');
+                        elements.outputSection.classList.remove('hidden');
+                        elements.btnStopGeneration.classList.remove('hidden');
+                        startTailing();
+                        
+                        // 同步当前内容
+                        if (data.current_content) {
+                            elements.outputContent.innerText = data.current_content;
+                            elements.outputContent.scrollTop = elements.outputContent.scrollHeight;
+                            lastTailedContent = data.current_content;
+                        }
+                    } else if (!serverIsGenerating && (!clientIsGenerating || streamUnavailable)) {
+                        stopTailing();
+                        // 回到页面时如果服务端已生成结束，但前端没收到 done，也要补齐最终状态和内容
+                        if (data.current_content) {
+                            elements.outputSection.classList.remove('hidden');
+                            elements.outputContent.innerText = data.current_content;
+                            elements.outputContent.scrollTop = elements.outputContent.scrollHeight;
+                            elements.genStatus.innerText = '生成完毕';
+                            elements.genStatus.classList.remove('hidden', 'animate-pulse');
+                            elements.genStatus.classList.add('bg-green-100', 'text-green-700');
+                        }
+                        if (clientIsGenerating) {
+                            setGenerating(false);
+                        }
+                        elements.btnStopGeneration.classList.add('hidden');
+                    }
+
+                    const anyGenerating = serverIsGenerating || clientIsGenerating;
+                    
+                    // 同步大纲生成按钮状态（文案/禁用都由状态决定，避免切屏后卡在“忙碌中”）
+                    elements.btnGenerateOutline.disabled = anyGenerating;
+                    if (anyGenerating) {
+                        elements.btnGenerateOutline.innerHTML = serverIsGenerating
+                            ? '<i class="fas fa-spinner fa-spin mr-2"></i>模型忙碌中...'
+                            : '<i class="fas fa-spinner fa-spin mr-2"></i>生成中...';
+                        elements.btnGenerateOutline.classList.add('opacity-50', 'cursor-not-allowed');
+                    } else {
+                        elements.btnGenerateOutline.innerHTML = '<i class="fas fa-magic"></i> 开始生成大纲';
+                        elements.btnGenerateOutline.classList.remove('opacity-50', 'cursor-not-allowed');
+                    }
+
                     if (!data.has_outline) {
                         elements.outlineStatus.innerText = "❌ 尚未生成大纲，请先生成大纲或导入大纲。";
                         elements.chapterList.innerHTML = '';
@@ -279,9 +481,6 @@
                     elements.outlineStatus.innerText = "✅ 大纲已就绪，点击下方章节开始生成正文。";
                     elements.btnDownloadOutline.classList.remove('hidden');
                     
-                    const globalDisabled = isGenerating ? 'disabled opacity-50 cursor-not-allowed' : '';
-                    const anyGenerating = isGenerating || generatingChapters.size > 0;
-
                     let html = `
                         <div class="flex gap-2 mb-4">
                             <button onclick="generateAllChapters()" ${anyGenerating ? 'disabled opacity-50 cursor-not-allowed' : ''} class="flex-1 bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2">
@@ -296,7 +495,12 @@
                     html += data.chapters.map(ch => {
                         const isGenerated = data.existing_chapters.includes(ch.number);
                         const isThisGenerating = generatingChapters.has(ch.number);
-                        const btnDisabled = (isGenerating || isThisGenerating) ? 'disabled opacity-50 cursor-not-allowed' : '';
+                        const isUnlocked = canGenerateChapterNow(ch.number, data.existing_chapters);
+                        const shouldDisableGenerateBtn = anyGenerating || isThisGenerating || (!isGenerated && !isUnlocked);
+                        const btnDisabled = shouldDisableGenerateBtn ? 'disabled opacity-50 cursor-not-allowed' : '';
+                        const buttonLabel = isThisGenerating
+                            ? '<i class="fas fa-spinner fa-spin mr-1"></i>正在生成'
+                            : (isGenerated ? '重新生成' : (isUnlocked ? '开始创作' : '等待上一章完成'));
 
                         return `
                             <div class="flex items-center justify-between p-3 border rounded-lg hover:bg-gray-50 transition-colors">
@@ -310,8 +514,8 @@
                                             <i class="fas fa-download"></i>
                                         </button>
                                     ` : ''}
-                                    <button onclick="generateChapter(${ch.number})" ${btnDisabled} class="px-4 py-1.5 rounded-md text-sm font-bold ${isGenerated ? 'bg-green-100 text-green-700' : 'bg-blue-600 text-white shadow-sm'}">
-                                        ${isThisGenerating ? '<i class="fas fa-spinner fa-spin mr-1"></i>正在生成' : (isGenerated ? '重新生成' : '开始创作')}
+                                    <button onclick="generateChapter(${ch.number})" ${btnDisabled} class="px-4 py-1.5 rounded-md text-sm font-bold ${isGenerated ? 'bg-green-100 text-green-700' : (isUnlocked ? 'bg-blue-600 text-white shadow-sm' : 'bg-gray-100 text-gray-400')}">
+                                        ${buttonLabel}
                                     </button>
                                 </div>
                             </div>
@@ -332,6 +536,8 @@
             if (chapterNum === null && isGenerating) return;
 
             const isFirstTask = !isGenerating && generatingChapters.size === 0;
+            const streamToken = ++activeStreamToken;
+            lastStreamActivityAt = Date.now();
             
             if (chapterNum !== null) {
                 setGenerating(true, chapterNum);
@@ -362,7 +568,12 @@
                 const decoder = new TextDecoder();
 
                 function read() {
+                    if (!currentReader || streamToken !== activeStreamToken) {
+                        return Promise.resolve();
+                    }
                     return currentReader.read().then(({ done, value }) => {
+                        if (streamToken !== activeStreamToken) return;
+                        lastStreamActivityAt = Date.now();
                         if (done) {
                             if (chapterNum !== null) setGenerating(false, chapterNum);
                             else setGenerating(false);
@@ -412,6 +623,7 @@
                 }
                 return read();
             }).catch(err => {
+                if (streamToken !== activeStreamToken) return;
                 if (err.name === 'AbortError') {
                     elements.outputContent.innerText += "\n\n[提示] 生成已中止";
                 } else {
@@ -421,6 +633,7 @@
                 else setGenerating(false);
                 currentReader = null;
                 abortController = null;
+                lastStreamActivityAt = 0;
             });
         }
 
@@ -435,7 +648,26 @@
             startStreaming('/api/generate_outline', payload);
         };
 
-        window.generateChapter = (num) => {
+        function canGenerateChapterNow(num, existingChapters = []) {
+            // 第一章可直接生成；其余章节需上一章已生成完成
+            if (num <= 1) return true;
+            return existingChapters.includes(num - 1);
+        }
+
+        window.generateChapter = async (num) => {
+            try {
+                const resp = await fetchAPI('/api/status');
+                const data = await resp.json();
+                if (data.success) {
+                    const existingChapters = data.existing_chapters || [];
+                    if (!canGenerateChapterNow(num, existingChapters)) {
+                        return alert(`请先完成第 ${num - 1} 章，再开始本章创作`);
+                    }
+                }
+            } catch (err) {
+                // 状态获取失败时不中断原有生成流程
+            }
+
             const payload = {
                 chapter_num: num,
                 model: elements.modelSelect.value
@@ -445,24 +677,41 @@
 
         // 初始状态
         updateProjectStatus();
+        
+        // 定期检查状态（特别是在后台生成时）
+        setInterval(() => {
+            if (document.visibilityState !== 'visible') return;
+            const clientIsGenerating = isGenerating || generatingChapters.size > 0;
+            const hasActiveStream = !!currentReader;
+            const streamUnavailable = !hasActiveStream || isStreamStale();
+            // 页面可见时：若服务端在生成但前端未稳定接流，持续同步追尾
+            if (serverIsGenerating && (!clientIsGenerating || streamUnavailable)) {
+                updateProjectStatus();
+                return;
+            }
+            // 兜底：可见状态下且无活动流时，低频同步，防止移动端事件丢失导致状态不刷新
+            if (streamUnavailable) {
+                updateProjectStatus();
+            }
+        }, 3000);
 
-        // 处理移动端切屏/切换应用导致的页面状态异常
+        // 切换回页面时自动刷新状态，同步后台生成内容
         document.addEventListener('visibilitychange', () => {
-            const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-            
             if (document.visibilityState === 'hidden') {
-                // 仅在移动端页面不可见时中止请求，防止 PC 端切换标签页也被中断
-                if (isMobile && abortController) {
-                    abortController.abort();
-                }
-            } else if (document.visibilityState === 'visible') {
-                // 页面重新可见时，仅在移动端检查状态是否异常（PC端切换标签页不应重置）
-                const hasInconsistentState = (isGenerating || generatingChapters.size > 0);
-                if (isMobile && hasInconsistentState) {
-                    isGenerating = false;
-                    generatingChapters.clear();
-                    updateProjectStatus();
-                }
+                detachStreamingState();
+                stopTailing();
+                return;
+            }
+            if (document.visibilityState === 'visible') {
+                updateProjectStatus();
+            }
+        });
+        window.addEventListener('pageshow', () => {
+            updateProjectStatus();
+        });
+        window.addEventListener('focus', () => {
+            if (document.visibilityState === 'visible') {
+                updateProjectStatus();
             }
         });
     </script>

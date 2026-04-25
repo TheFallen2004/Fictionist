@@ -107,6 +107,13 @@ class Database:
             rows = cursor.fetchall()
             return [{"number": r[0], "title": r[1], "content": r[2]} for r in rows]
 
+    def clear_chapters(self, user_id):
+        """清空指定用户的所有章节（保留项目与大纲）"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM chapters WHERE user_id = ?', (user_id,))
+            conn.commit()
+
     def delete_project(self, user_id):
         """删除项目及相关章节"""
         with self._get_connection() as conn:
