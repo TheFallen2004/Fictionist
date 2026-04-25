@@ -118,11 +118,8 @@ def get_status():
         is_running = user_id in active_user_tasks
         current_task_session = active_user_tasks.get(user_id, {}).get("session_id")
         
-        # 如果请求来自新会话，但旧会话的任务还在运行，自动停止旧任务（刷新页面场景）
-        if is_running and session_id and current_task_session != session_id:
-            logger.info(f"检测到来自新 Session ({session_id}) 的状态请求，自动停止旧 Session ({current_task_session}) 的任务...")
-            cancel_user_active_task(user_id, clear_content=False)
-            is_running = False
+        # 仅查询状态，不在 /api/status 中触发任务取消，避免移动端切屏/刷新导致长任务被误中断
+        # 如需接管任务，交由显式的停止接口或后续专用接管接口处理
 
         return jsonify({
             "success": True,
@@ -302,60 +299,94 @@ def generate_all_chapters():
     generator, model = get_generator(user_id), request.json.get('model')
     
     cancel_user_active_task(user_id)
-    msg_queue, request_id_container = queue.Queue(), {"id": None}
-    
-    def stream_all():
+    msg_queue = queue.Queue()
+
+    async def run_all_chapters_in_background():
         try:
             chapters_info = generator._parse_outline()
             existing = generator._get_existing_chapters()
-            
+
             for chapter in chapters_info:
                 c_num = chapter["number"]
-                if c_num in existing: continue
-                
-                chapter_title = chapter["title"]
-                yield f"data: {json.dumps({'type': 'info', 'content': f'>>> 正在一键生成：第 {c_num} 章 {chapter_title}'})}\n\n"
-                
-                chapter_done, full_content = threading.Event(), ""
+                if c_num in existing:
+                    continue
 
-                async def callback(status_data):
-                    nonlocal full_content
-                    if status_data["type"] == "chunk":
-                        full_content += status_data["content"]
-                        active_generation_content[user_id] = full_content
-                    msg_queue.put(status_data)
-                    if status_data["type"] in ["done", "error"]:
-                        if status_data["type"] == "done":
-                            db.save_chapter(user_id, c_num, chapter["title"], full_content)
+                chapter_title = chapter["title"]
+                msg_queue.put({"type": "info", "content": f">>> 正在一键生成：第 {c_num} 章 {chapter_title}"})
+
+                chapter_done = asyncio.Event()
+                content_holder = {"full_content": ""}
+
+                async def callback(status_data, chapter_num=c_num, title=chapter_title):
+                    try:
+                        if status_data["type"] == "chunk":
+                            content_holder["full_content"] += status_data["content"]
+                            active_generation_content[user_id] = content_holder["full_content"]
+                        msg_queue.put(status_data)
+                        if status_data["type"] in ["done", "error"]:
+                            if status_data["type"] == "done":
+                                db.save_chapter(user_id, chapter_num, title, content_holder["full_content"])
+                            chapter_done.set()
+                    except Exception as cb_err:
+                        logger.error(f"一键生成回调异常（第 {chapter_num} 章）: {cb_err}")
+                        msg_queue.put({"type": "error", "content": f"第 {chapter_num} 章处理失败: {cb_err}"})
                         chapter_done.set()
 
-                def set_rid(rid): 
-                    request_id_container["id"] = rid
+                def set_rid(rid, chapter_num=c_num):
                     active_user_tasks[user_id] = {"request_id": rid, "session_id": session_id}
+                    logger.info(f"一键生成请求已入队 (Session: {session_id})，章节: {chapter_num}，分配 ID: {rid}")
 
                 full_outline = generator._get_outline_content()
                 prev_summary = ""
                 if c_num > 1:
-                    prev_c = db.get_chapter(user_id, c_num-1)
-                    if prev_c: prev_summary = prev_c[-1000:]
-                
+                    prev_c = db.get_chapter(user_id, c_num - 1)
+                    if prev_c:
+                        prev_summary = prev_c[-1000:]
+
                 template = generator.template_env.get_template("chapter.j2")
-                prompt = template.render(book_title=chapter["book_title"], chapter_title=chapter["title"], chapter_number=c_num, previous_summary=prev_summary, outline=full_outline)
+                prompt = template.render(
+                    book_title=chapter["book_title"],
+                    chapter_title=chapter["title"],
+                    chapter_number=c_num,
+                    previous_summary=prev_summary,
+                    outline=full_outline
+                )
 
-                asyncio.run_coroutine_threadsafe(generator.llm.generate_chapter(prompt, model=model, stream=True, callback=callback, id_callback=set_rid), background_loop)
+                await generator.llm.generate_chapter(
+                    prompt, model=model, stream=True, callback=callback, id_callback=set_rid
+                )
+                await chapter_done.wait()
 
-                while not chapter_done.is_set():
-                    try:
-                        status_data = msg_queue.get(timeout=1.0)
-                        yield f"data: {json.dumps(status_data)}\n\n"
-                    except queue.Empty:
-                        yield ": heartbeat\n\n"
-            
-            yield f"data: {json.dumps({'type': 'done', 'content': '所有章节已生成完毕！'})}\n\n"
+                # 若被用户主动停止，不继续后续章节
+                if user_id not in active_user_tasks:
+                    msg_queue.put({"type": "info", "content": "任务已停止"})
+                    break
+
+                existing = generator._get_existing_chapters()
+
+            if user_id in active_user_tasks:
+                msg_queue.put({"type": "done", "content": "所有章节已生成完毕！"})
+        except Exception as e:
+            logger.error(f"一键生成异常: {e}", exc_info=True)
+            msg_queue.put({"type": "error", "content": str(e)})
+        finally:
             cancel_user_active_task(user_id, clear_content=False)
+            msg_queue.put(None)
+
+    asyncio.run_coroutine_threadsafe(run_all_chapters_in_background(), background_loop)
+
+    def stream_all():
+        try:
+            while True:
+                try:
+                    status_data = msg_queue.get(timeout=1.0)
+                    if status_data is None:
+                        break
+                    yield f"data: {json.dumps(status_data)}\n\n"
+                except queue.Empty:
+                    yield ": heartbeat\n\n"
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
-            cancel_user_active_task(user_id, clear_content=False)
         finally:
             pass
 
