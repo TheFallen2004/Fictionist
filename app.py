@@ -41,21 +41,12 @@ loop_ready.wait(timeout=5)
 active_user_tasks = {}
 # 用于追踪每个用户正在生成的中间内容
 active_generation_content = {}
-# 缓存每个用户的生成器实例，避免轮询状态时重复初始化 LLM 客户端
-generator_cache = {}
-generator_cache_lock = threading.Lock()
 
-def cancel_user_active_task(user_id, clear_content: bool = True):
-    """如果该用户已经有活跃任务，先停止旧的
-
-    clear_content:
-      - True: 终止/抢占任务时清理中间输出（默认）
-      - False: 任务自然结束时保留最后输出，便于前端回前台后同步显示
-    """
+def cancel_user_active_task(user_id):
+    """如果该用户已经有活跃任务，先停止旧的"""
     if user_id in active_user_tasks:
         task_info = active_user_tasks.pop(user_id)
-        if clear_content:
-            active_generation_content.pop(user_id, None)
+        active_generation_content.pop(user_id, None)
         background_loop.call_soon_threadsafe(request_queue.cancel_request, task_info["request_id"])
         return True
     return False
@@ -67,34 +58,9 @@ def get_user_id():
         uid = request.args.get('user_id', 'default')
     return uid
 
-def build_api_override(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    从请求载荷中构建外部模型 API 覆盖配置（OpenAI 兼容接口）。
-    """
-    if not payload:
-        return {}
-    api_mode = payload.get("api_mode", "local")
-    if api_mode != "external":
-        return {}
-
-    base_url = (payload.get("external_api_base") or "").strip()
-    api_key = (payload.get("external_api_key") or "").strip()
-    if not base_url:
-        return {}
-
-    return {
-        "base_url": base_url,
-        "api_key": api_key,
-    }
-
 def get_generator(user_id):
     """为特定用户获取生成器实例"""
-    with generator_cache_lock:
-        generator = generator_cache.get(user_id)
-        if generator is None:
-            generator = NovelGenerator("config.yaml", user_id=user_id)
-            generator_cache[user_id] = generator
-        return generator
+    return NovelGenerator("config.yaml", user_id=user_id)
 
 @app.route('/')
 def index():
@@ -107,13 +73,8 @@ def get_models():
     try:
         user_id = get_user_id()
         generator = get_generator(user_id)
-        api_override = build_api_override({
-            "api_mode": request.args.get("api_mode", "local"),
-            "external_api_base": request.args.get("external_api_base", ""),
-            "external_api_key": request.args.get("external_api_key", ""),
-        })
         # 在后台循环中运行异步任务，并等待结果（同步等待）
-        future = asyncio.run_coroutine_threadsafe(generator.llm.list_models(api_override=api_override), background_loop)
+        future = asyncio.run_coroutine_threadsafe(generator.llm.list_models(), background_loop)
         models = future.result(timeout=10) # 10秒超时
         return jsonify({"success": True, "models": models})
     except Exception as e:
@@ -143,8 +104,11 @@ def get_status():
         is_running = user_id in active_user_tasks
         current_task_session = active_user_tasks.get(user_id, {}).get("session_id")
         
-        # 仅查询状态，不在 /api/status 中触发任务取消，避免移动端切屏/刷新导致长任务被误中断
-        # 如需接管任务，交由显式的停止接口或后续专用接管接口处理
+        # 如果请求来自新会话，但旧会话的任务还在运行，自动停止旧任务（刷新页面场景）
+        if is_running and session_id and current_task_session != session_id:
+            logger.info(f"检测到来自新 Session ({session_id}) 的状态请求，自动停止旧 Session ({current_task_session}) 的任务...")
+            cancel_user_active_task(user_id)
+            is_running = False
 
         return jsonify({
             "success": True,
@@ -184,7 +148,6 @@ def generate_outline():
     generator = get_generator(user_id)
     
     title, synopsis, desc, model = data.get('title'), data.get('synopsis'), data.get('desc', ''), data.get('model')
-    api_override = build_api_override(data)
 
     if not title or not synopsis:
         return jsonify({"success": False, "error": "标题和简介不能为空"})
@@ -210,11 +173,9 @@ def generate_outline():
                 
                 if status_data["type"] in ["done", "error"]:
                     if status_data["type"] == "done":
-                        # 大纲重生成成功后，旧章节作废并重置为待创作状态
-                        db.clear_chapters(user_id)
                         db.save_outline(user_id, full_content)
                     msg_queue.put(None)
-                    cancel_user_active_task(user_id, clear_content=False)
+                    cancel_user_active_task(user_id)
 
             def set_request_id(rid):
                 request_id_container["id"] = rid
@@ -225,20 +186,13 @@ def generate_outline():
                 template = generator.template_env.get_template("outline.j2")
                 prompt = template.render(book_title=title, synopsis=synopsis, desc=desc)
                 db.save_project(user_id, title, synopsis, desc)
-                await generator.llm.generate_outline(
-                    prompt,
-                    model=model,
-                    api_override=api_override,
-                    stream=True,
-                    callback=queue_callback,
-                    id_callback=set_request_id
-                )
+                await generator.llm.generate_outline(prompt, model=model, stream=True, callback=queue_callback, id_callback=set_request_id)
 
             asyncio.run_coroutine_threadsafe(submit_task(), background_loop)
             
             while True:
                 try:
-                    status_data = msg_queue.get(timeout=1.0)
+                    status_data = msg_queue.get(timeout=2.0)
                     if status_data is None: break
                     yield f"data: {json.dumps(status_data)}\n\n"
                 except queue.Empty:
@@ -259,7 +213,6 @@ def generate_chapter():
     session_id = request.headers.get('X-Session-ID') or request.args.get('session_id')
     generator = get_generator(user_id)
     chapter_num, model = int(data.get('chapter_num')), data.get('model')
-    api_override = build_api_override(data)
 
     cancel_user_active_task(user_id)
 
@@ -298,7 +251,7 @@ def generate_chapter():
                     if status_data["type"] == "done":
                         db.save_chapter(user_id, chapter_num, target_chapter["title"], full_content)
                     msg_queue.put(None)
-                    cancel_user_active_task(user_id, clear_content=False)
+                    cancel_user_active_task(user_id)
 
             def set_request_id(rid):
                 request_id_container["id"] = rid
@@ -306,20 +259,13 @@ def generate_chapter():
                 logger.info(f"章节请求已入队 (Session: {session_id})，分配 ID: {rid}")
 
             async def submit_task():
-                await generator.llm.generate_chapter(
-                    prompt,
-                    model=model,
-                    api_override=api_override,
-                    stream=True,
-                    callback=queue_callback,
-                    id_callback=set_request_id
-                )
+                await generator.llm.generate_chapter(prompt, model=model, stream=True, callback=queue_callback, id_callback=set_request_id)
 
             asyncio.run_coroutine_threadsafe(submit_task(), background_loop)
             
             while True:
                 try:
-                    status_data = msg_queue.get(timeout=1.0)
+                    status_data = msg_queue.get(timeout=2.0)
                     if status_data is None: break
                     yield f"data: {json.dumps(status_data)}\n\n"
                 except queue.Empty:
@@ -337,104 +283,63 @@ def generate_all_chapters():
     """一键生成所有章节"""
     user_id = get_user_id()
     session_id = request.headers.get('X-Session-ID') or request.args.get('session_id')
-    payload = request.json or {}
-    generator, model = get_generator(user_id), payload.get('model')
-    api_override = build_api_override(payload)
+    generator, model = get_generator(user_id), request.json.get('model')
     
     cancel_user_active_task(user_id)
-    msg_queue = queue.Queue()
-
-    async def run_all_chapters_in_background():
+    msg_queue, request_id_container = queue.Queue(), {"id": None}
+    
+    def stream_all():
         try:
             chapters_info = generator._parse_outline()
             existing = generator._get_existing_chapters()
-
+            
             for chapter in chapters_info:
                 c_num = chapter["number"]
-                if c_num in existing:
-                    continue
-
+                if c_num in existing: continue
+                
                 chapter_title = chapter["title"]
-                msg_queue.put({"type": "info", "content": f">>> 正在一键生成：第 {c_num} 章 {chapter_title}"})
+                yield f"data: {json.dumps({'type': 'info', 'content': f'>>> 正在一键生成：第 {c_num} 章 {chapter_title}'})}\n\n"
+                
+                chapter_done, full_content = threading.Event(), ""
 
-                chapter_done = asyncio.Event()
-                content_holder = {"full_content": ""}
-
-                async def callback(status_data, chapter_num=c_num, title=chapter_title):
-                    try:
-                        if status_data["type"] == "chunk":
-                            content_holder["full_content"] += status_data["content"]
-                            active_generation_content[user_id] = content_holder["full_content"]
-                        msg_queue.put(status_data)
-                        if status_data["type"] in ["done", "error"]:
-                            if status_data["type"] == "done":
-                                db.save_chapter(user_id, chapter_num, title, content_holder["full_content"])
-                            chapter_done.set()
-                    except Exception as cb_err:
-                        logger.error(f"一键生成回调异常（第 {chapter_num} 章）: {cb_err}")
-                        msg_queue.put({"type": "error", "content": f"第 {chapter_num} 章处理失败: {cb_err}"})
+                async def callback(status_data):
+                    nonlocal full_content
+                    if status_data["type"] == "chunk":
+                        full_content += status_data["content"]
+                        active_generation_content[user_id] = full_content
+                    msg_queue.put(status_data)
+                    if status_data["type"] in ["done", "error"]:
+                        if status_data["type"] == "done":
+                            db.save_chapter(user_id, c_num, chapter["title"], full_content)
                         chapter_done.set()
 
-                def set_rid(rid, chapter_num=c_num):
+                def set_rid(rid): 
+                    request_id_container["id"] = rid
                     active_user_tasks[user_id] = {"request_id": rid, "session_id": session_id}
-                    logger.info(f"一键生成请求已入队 (Session: {session_id})，章节: {chapter_num}，分配 ID: {rid}")
 
                 full_outline = generator._get_outline_content()
                 prev_summary = ""
                 if c_num > 1:
-                    prev_c = db.get_chapter(user_id, c_num - 1)
-                    if prev_c:
-                        prev_summary = prev_c[-1000:]
-
+                    prev_c = db.get_chapter(user_id, c_num-1)
+                    if prev_c: prev_summary = prev_c[-1000:]
+                
                 template = generator.template_env.get_template("chapter.j2")
-                prompt = template.render(
-                    book_title=chapter["book_title"],
-                    chapter_title=chapter["title"],
-                    chapter_number=c_num,
-                    previous_summary=prev_summary,
-                    outline=full_outline
-                )
+                prompt = template.render(book_title=chapter["book_title"], chapter_title=chapter["title"], chapter_number=c_num, previous_summary=prev_summary, outline=full_outline)
 
-                await generator.llm.generate_chapter(
-                    prompt,
-                    model=model,
-                    api_override=api_override,
-                    stream=True,
-                    callback=callback,
-                    id_callback=set_rid
-                )
-                await chapter_done.wait()
+                asyncio.run_coroutine_threadsafe(generator.llm.generate_chapter(prompt, model=model, stream=True, callback=callback, id_callback=set_rid), background_loop)
 
-                # 若被用户主动停止，不继续后续章节
-                if user_id not in active_user_tasks:
-                    msg_queue.put({"type": "info", "content": "任务已停止"})
-                    break
-
-                existing = generator._get_existing_chapters()
-
-            if user_id in active_user_tasks:
-                msg_queue.put({"type": "done", "content": "所有章节已生成完毕！"})
-        except Exception as e:
-            logger.error(f"一键生成异常: {e}", exc_info=True)
-            msg_queue.put({"type": "error", "content": str(e)})
-        finally:
-            cancel_user_active_task(user_id, clear_content=False)
-            msg_queue.put(None)
-
-    asyncio.run_coroutine_threadsafe(run_all_chapters_in_background(), background_loop)
-
-    def stream_all():
-        try:
-            while True:
-                try:
-                    status_data = msg_queue.get(timeout=1.0)
-                    if status_data is None:
-                        break
-                    yield f"data: {json.dumps(status_data)}\n\n"
-                except queue.Empty:
-                    yield ": heartbeat\n\n"
+                while not chapter_done.is_set():
+                    try:
+                        status_data = msg_queue.get(timeout=1.0)
+                        yield f"data: {json.dumps(status_data)}\n\n"
+                    except queue.Empty:
+                        yield ": heartbeat\n\n"
+            
+            yield f"data: {json.dumps({'type': 'done', 'content': '所有章节已生成完毕！'})}\n\n"
+            cancel_user_active_task(user_id)
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
+            cancel_user_active_task(user_id)
         finally:
             pass
 
@@ -500,8 +405,6 @@ def upload_outline():
 
     try:
         content = file.read().decode('utf-8')
-        # 导入新大纲后，旧章节内容不再匹配，应重置章节状态
-        db.clear_chapters(user_id)
         db.save_outline(user_id, content)
         return jsonify({"success": True, "message": "大纲导入成功"})
     except Exception as e:
